@@ -13,47 +13,12 @@ from .propertymembers import ParseException
 logger = logging.getLogger(__name__)
 
 
-# All xml data received from the driver should be contained in one of the following tags
-TAGS = (b'message',
-        b'delProperty',
-        b'defSwitchVector',
-        b'setSwitchVector',
-        b'defLightVector',
-        b'setLightVector',
-        b'defTextVector',
-        b'setTextVector',
-        b'defNumberVector',
-        b'setNumberVector',
-        b'defBLOBVector',
-        b'setBLOBVector',
-        b'getProperties'       # for snooping
-       )
-
 DEFTAGS = ( 'defSwitchVector',
             'defLightVector',
             'defTextVector',
             'defNumberVector',
             'defBLOBVector'
           )
-
-
-
-
-# _STARTTAGS is a tuple of ( b'<defTextVector', ...  ) data received will be tested to start with such a starttag
-_STARTTAGS = tuple(b'<' + tag for tag in TAGS)
-
-# _ENDTAGS is a tuple of ( b'</defTextVector>', ...  ) data received will be tested to end with such an endtag
-_ENDTAGS = tuple(b'</' + tag + b'>' for tag in TAGS)
-
-
-
-def _makestart(element):
-    "Given an xml element, returns a string of its start, including < tag attributes >"
-    attriblist = ["<", element.tag]
-    for key,value in element.attrib.items():
-        attriblist.append(f" {key}=\"{value}\"")
-    attriblist.append(">")
-    return "".join(attriblist)
 
 
 
@@ -137,6 +102,13 @@ class IPyClient(collections.UserDict):
 
         # Enables reports, by adding INFO logs to client messages
         self.enable_reports = True
+
+        # when a define BLOB is received, if self.resend_enableBLOB_on_def is True
+        # this client then calls resend_enableBLOB to automatically send a BLOB enable
+        # instruction for the device and vector defined.
+        # If this is set to False, no auto resend will be used, leaving it to
+        # you to call send_enableBLOB when a defBLOBVector event is received
+        self.resend_enableBLOB_on_def = True
 
         # holds dictionary of initial user strings
         self.user_string_dict = {}
@@ -365,7 +337,7 @@ Setting it to None will transmit an enableBLOB for all devices set to the enable
         return sum(map(lambda x:1 if x.enable else 0, self.data.values()))
 
 
-    def __setitem__(self, device):
+    def __setitem__(self, devicename, device):
         "Devices are added by being learnt from the driver, they cannot be manually added"
         raise KeyError
 
@@ -604,7 +576,7 @@ Setting it to None will transmit an enableBLOB for all devices set to the enable
             data = copy.deepcopy(rxdata)
             tag = data.tag
             for element in data:
-                if tag  == "newBLOBVector":
+                if tag  == "newBLOBVector" or tag == "setBLOBVector":
                     element.text = "NOT LOGGED"
             binarydata = ET.tostring(data)
             logger.debug(startlog + binarydata.decode())
@@ -617,118 +589,66 @@ Setting it to None will transmit an enableBLOB for all devices set to the enable
             logger.debug(startlog + binarydata[0].decode() + ">")
 
     async def _run_rx(self):
-        "pass xml.etree.ElementTree data receive handler"
+        """Receive and dispatch INDI XML elements from the TCP stream.
+
+        Uses XMLPullParser for streaming, chunk-at-a-time parsing with no
+        user-space accumulation.  Because INDI sends a sequence of top-level
+        XML elements with no document root, the stream is wrapped in a
+        synthetic <root> element.  "end" events whose depth returns to 1
+        (direct children of the wrapper) mark complete INDI messages.
+        """
+        def _make_parser():
+            p = ET.XMLPullParser(events=("start", "end"))
+            p.feed(b"<root>")
+            d = 0
+            root_elem = None
+            for ev, el in p.read_events():
+                if ev == "start":
+                    d += 1
+                    root_elem = el   # the synthetic <root> Element
+            return p, d, root_elem
+
+        parser, depth, root_elem = _make_parser()
         try:
-            # get block of xml.etree.ElementTree data
-            # from self._xmlinput
             while self.connected and (not self._stop):
-                rxdata = await self._xmlinput()
-                if rxdata is None:
+                await asyncio.sleep(0)
+                try:
+                    data = await self._reader.read(65536)
+                except ConnectionError:
+                    raise
+                except Exception:
+                    await asyncio.sleep(0.1)
+                    continue
+                if not data:
+                    await asyncio.sleep(0.01)
+                    continue
+                if not self.connected or self._stop:
                     return
-                # and call the receive handler
-                await self._rxhandler(rxdata)
-                # log it, then continue with next block
-                if logger.isEnabledFor(logging.DEBUG):
-                    self._logrx(rxdata)
+                self.tx_timer = None
+                self.idle_timer = time.time()
+                try:
+                    parser.feed(data)
+                except ET.ParseError:
+                    logger.error("IPyClient: XML parse error, resetting parser state")
+                    parser, depth, root_elem = _make_parser()
+                    continue
+                for event, element in parser.read_events():
+                    if event == "start":
+                        depth += 1
+                    elif event == "end":
+                        depth -= 1
+                        if depth == 1:
+                            # A complete top-level INDI element is ready.
+                            await self._rxhandler(element)
+                            if logger.isEnabledFor(logging.DEBUG):
+                                self._logrx(element)
+                            if root_elem is not None:
+                                root_elem.remove(element)
         except ConnectionError:
             raise
         except Exception:
             logger.exception("Exception report from IPyClient._run_rx")
             raise
-
-
-    async def _xmlinput(self):
-        """get received data, parse it, and return it as xml.etree.ElementTree object
-           Returns None if notconnected/stop flags arises"""
-        message = b''
-        messagetagnumber = None
-        while self.connected and (not self._stop):
-            await asyncio.sleep(0)
-            data = await self._datainput()
-            # data is either None, or binary data ending in b">"
-            if data is None:
-                return
-            if not self.connected:
-                return
-            if self._stop:
-                return
-            if not message:
-                # data is expected to start with <tag, first strip any newlines
-                data = data.strip()
-                for index, st in enumerate(_STARTTAGS):
-                    if data.startswith(st):
-                        messagetagnumber = index
-                        break
-                    elif st in data:
-                        # remove any data prior to a starttag
-                        positionofst = data.index(st)
-                        data = data[positionofst:]
-                        messagetagnumber = index
-                        break
-                else:
-                    # data does not start with a recognised tag, so ignore it
-                    # and continue waiting for a valid message start
-                    continue
-                # set this data into the received message
-                message = data
-                # either further children of this tag are coming, or maybe its a single tag ending in "/>"
-                if message.endswith(b'/>'):
-                    # the message is complete, handle message here
-                    try:
-                        root = ET.fromstring(message.decode("us-ascii"))
-                    except ET.ParseError:
-                       # failed to parse the message, continue at beginning
-                        message = b''
-                        messagetagnumber = None
-                        continue
-                    # xml datablock done, return it
-                    return root
-                # and read either the next message, or the children of this tag
-                continue
-            # To reach this point, the message is in progress, with a messagetagnumber set
-            # keep adding the received data to message, until an endtag is reached
-            message += data
-            if message.endswith(_ENDTAGS[messagetagnumber]):
-                # the message is complete, handle message here
-                try:
-                    root = ET.fromstring(message.decode("us-ascii"))
-                except ET.ParseError:
-                    # failed to parse the message, continue at beginning
-                    message = b''
-                    messagetagnumber = None
-                    continue
-                # xml datablock done, return it
-                return root
-            # so message is in progress, with a messagetagnumber set
-            # but no valid endtag received yet, so continue the loop
-
-
-    async def _datainput(self):
-        """Waits for binary string of data ending in > from the port
-           Returns None if notconnected/stop flags arises"""
-        binarydata = b""
-        while self.connected and (not self._stop):
-            await asyncio.sleep(0)
-            try:
-                data = await self._reader.readuntil(separator=b'>')
-            except asyncio.LimitOverrunError:
-                data = await self._reader.read(n=32000)
-            except Exception:
-                binarydata = b""
-                await asyncio.sleep(0.1)
-                continue
-            if not data:
-                await asyncio.sleep(0.01)
-                continue
-            # data received
-            self.tx_timer = None
-            self.idle_timer = time.time()
-            if b">" in data:
-                binarydata = binarydata + data
-                return binarydata
-            # data has content but no > found
-            binarydata += data
-            # could put a max value here to stop this increasing indefinetly
 
 
     async def _rxhandler(self, xmldata):
@@ -746,6 +666,10 @@ Setting it to None will transmit an enableBLOB for all devices set to the enable
                     else:
                         # if no devicename and not message or getProperties, do nothing
                         return
+                elif xmldata.tag in ("enableBLOB", "newTextVector", "newNumberVector", "newSwitchVector", "newBLOBVector"):
+                    # tags received from other clients
+                    # Currently newXXX tags are ignored, this could change
+                    return
                 elif devicename in self:
                     # device is known about
                     device = self[devicename]
@@ -769,7 +693,8 @@ Setting it to None will transmit an enableBLOB for all devices set to the enable
 
             if event.eventtype == "DefineBLOB":
                 # every time a defBLOBVector is received, send an enable BLOB instruction
-                await self.resend_enableBLOB(event.devicename, event.vectorname)
+                if self.resend_enableBLOB_on_def:
+                    await self.resend_enableBLOB(event.devicename, event.vectorname)
             elif self._BLOBfolder and (event.eventtype == "SetBLOB"):
                 # If this event is a setblob, and if blobfolder has been defined, then save the blob to
                 # a file in blobfolder, and set the member.filename to the filename saved
