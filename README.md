@@ -51,9 +51,23 @@ The package help is:
     loglevel:4 As 1 plus xml vectors and all contents
 
 
-This terminal should work with any INDI service, however associated packages by the same author are:
+This terminal should work with any INDI service. Associated packages by the same author are listed below.
+
+Another 'terminal' client indipyterm is also available, by the same author, which you may prefer to indipyconsole.
+
+indipyterm can run on other OS's apart from Linux, and gives a more attractive terminal output, however it depends on third party libraries whereas indipyconsole uses the Python standard library curses package, which is only available on Linux.
+
+## indipyterm
+
+A terminal INDI client.
+
+https://github.com/bernie-skipole/indipyterm
+
+https://pypi.org/project/indipyterm
 
 ## indipyserver
+
+A Python INDI server, serves INDI drivers on a port.
 
 https://github.com/bernie-skipole/indipyserver
 
@@ -63,28 +77,30 @@ https://indipyserver.readthedocs.io
 
 ## indipydriver
 
+Package with classes used to create INDI drivers.
+
 https://github.com/bernie-skipole/indipydriver
 
 https://pypi.org/project/indipydriver
 
 https://indipydriver.readthedocs.io
 
+## indipyclient
+
+Package with classes used to create INDI clients.
+
+https://github.com/bernie-skipole/indipyclient
+
+https://pypi.org/project/indipyclient
+
+https://indipyclient.readthedocs.io
+
 ## indipyweb
+
+Web server and INDI client, connects to an INDI serving port, and serves client pages for connected browsers.
 
 https://github.com/bernie-skipole/indipyweb
 
 https://pypi.org/project/indipyweb
 
-## indipyterm
 
-A further package indipyterm is also available, by the same author, which you may prefer.
-
-indipyterm can run on other OS's apart from Linux, and gives a more attractive terminal output, however it depends on third party libraries.
-
-indipyconsole uses the Python standard library curses package, which is only available on Linux.
-
-The main purpose of indipyconsole is to provide an indipendent client, without dependencies.
-
-https://github.com/bernie-skipole/indipyterm
-
-https://pypi.org/project/indipyterm
